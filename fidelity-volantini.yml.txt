@@ -1,0 +1,282 @@
+# App Carte Fedeltà & Volantini Supermercati
+# Avvio rapido: docker compose -f fidelity-volantini.yml up -d
+# Poi apri nel browser: http://localhost:8080
+
+services:
+  fidelity-app:
+    image: python:3.11-alpine
+    container_name: fidelity-volantini
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    volumes:
+      - fidelity_data:/data
+    environment:
+      - PORT=8080
+      - DB_PATH=/data/app.db
+    command:
+      - python3
+      - -c
+      - |
+        import json, os, sqlite3
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        from urllib.parse import urlparse
+
+        DB_PATH = os.environ.get("DB_PATH", "/data/app.db")
+        PORT = int(os.environ.get("PORT", "8080"))
+
+        def init_db():
+            os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
+            con = sqlite3.connect(DB_PATH)
+            cur = con.cursor()
+            cur.execute('''
+                CREATE TABLE IF NOT EXISTS cards (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT NOT NULL,
+                    code TEXT NOT NULL,
+                    color TEXT DEFAULT '#2563eb',
+                    notes TEXT DEFAULT ''
+                )
+            ''')
+            cur.execute('''
+                CREATE TABLE IF NOT EXISTS flyers (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    supermarket TEXT NOT NULL,
+                    url TEXT NOT NULL,
+                    valid_until TEXT DEFAULT ''
+                )
+            ''')
+            con.commit()
+            con.close()
+
+        HTML_PAGE = r'''<!DOCTYPE html>
+        <html lang="it">
+        <head>
+          <meta charset="UTF-8" />
+          <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+          <title>Carte Fedeltà & Volantini</title>
+          <script src="https://cdn.jsdelivr.net/npm/jsbarcode@3.11.6/dist/JsBarcode.all.min.js"></script>
+          <style>
+            :root { --bg: #f4f6f9; --card: #ffffff; --text: #1e293b; --muted: #64748b; --accent: #2563eb; }
+            * { box-sizing: border-box; font-family: system-ui, -apple-system, sans-serif; }
+            body { margin: 0; background: var(--bg); color: var(--text); padding: 16px; }
+            .container { max-width: 900px; margin: 0 auto; }
+            header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 16px; }
+            h1 { font-size: 1.4rem; margin: 0; }
+            .tabs { display: flex; gap: 8px; margin-bottom: 16px; }
+            .tab { padding: 10px 16px; border: none; border-radius: 8px; background: #e2e8f0; cursor: pointer; font-weight: 600; }
+            .tab.active { background: var(--accent); color: #fff; }
+            .panel { display: none; }
+            .panel.active { display: block; }
+            form { background: var(--card); padding: 16px; border-radius: 12px; display: grid; gap: 10px; margin-bottom: 16px; box-shadow: 0 2px 8px rgba(0,0,0,0.05); }
+            input, button { padding: 10px; border-radius: 8px; border: 1px solid #cbd5e1; font-size: 0.95rem; }
+            button.primary { background: var(--accent); color: #fff; border: none; font-weight: 600; cursor: pointer; }
+            .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 12px; }
+            .item { background: var(--card); padding: 14px; border-radius: 12px; box-shadow: 0 2px 8px rgba(0,0,0,0.05); display: flex; flex-direction: column; gap: 8px; }
+            .item-head { display: flex; justify-content: space-between; align-items: center; }
+            .badge { width: 12px; height: 12px; border-radius: 50%; display: inline-block; margin-right: 6px; }
+            .del { background: #fee2e2; color: #b91c1c; border: none; padding: 4px 8px; border-radius: 6px; cursor: pointer; font-size: 0.8rem; }
+            .barcode { width: 100%; height: 64px; }
+            a.btn-link { text-align: center; text-decoration: none; background: #0f766e; color: #fff; padding: 8px; border-radius: 8px; font-weight: 600; }
+            .muted { color: var(--muted); font-size: 0.85rem; }
+          </style>
+        </head>
+        <body>
+          <div class="container">
+            <header>
+              <h1>Carte Fedeltà & Volantini</h1>
+            </header>
+            <div class="tabs">
+              <button class="tab active" onclick="switchTab('cards', this)">Carte Fedeltà</button>
+              <button class="tab" onclick="switchTab('flyers', this)">Volantini</button>
+            </div>
+
+            <div id="cards" class="panel active">
+              <form onsubmit="addCard(event)">
+                <input id="c-name" placeholder="Nome supermercato (es. Conad, Esselunga)" required />
+                <input id="c-code" placeholder="Numero / codice a barre carta" required />
+                <div style="display:flex; gap:8px;">
+                  <input id="c-color" type="color" value="#2563eb" style="width:60px; padding:4px;" />
+                  <input id="c-notes" placeholder="Note opzionali" style="flex:1;" />
+                </div>
+                <button class="primary" type="submit">Aggiungi Carta</button>
+              </form>
+              <div id="cards-list" class="grid"></div>
+            </div>
+
+            <div id="flyers" class="panel">
+              <form onsubmit="addFlyer(event)">
+                <input id="f-name" placeholder="Supermercato (es. Lidl, Eurospin)" required />
+                <input id="f-url" type="url" placeholder="Link volantino (https://...)" required />
+                <input id="f-valid" placeholder="Scadenza / note (es. fino al 31/12)" />
+                <button class="primary" type="submit">Aggiungi Volantino</button>
+              </form>
+              <div id="flyers-list" class="grid"></div>
+            </div>
+          </div>
+
+          <script>
+            function switchTab(id, btn) {
+              document.querySelectorAll('.panel').forEach(p => p.classList.remove('active'));
+              document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
+              document.getElementById(id).classList.add('active');
+              btn.classList.add('active');
+            }
+
+            async function loadCards() {
+              const res = await fetch('/api/cards');
+              const data = await res.json();
+              const list = document.getElementById('cards-list');
+              list.innerHTML = '';
+              data.forEach(c => {
+                const div = document.createElement('div');
+                div.className = 'item';
+                div.innerHTML = `
+                  <div class="item-head">
+                    <strong><span class="badge" style="background:${c.color}"></span>${c.name}</strong>
+                    <button class="del" onclick="delCard(${c.id})">Elimina</button>
+                  </div>
+                  <svg class="barcode" id="bc-${c.id}"></svg>
+                  <div class="muted">${c.code}${c.notes ? ' • ' + c.notes : ''}</div>
+                `;
+                list.appendChild(div);
+                try {
+                  JsBarcode('#bc-' + c.id, c.code, { format: 'CODE128', displayValue: false, height: 50, margin: 0 });
+                } catch (e) {}
+              });
+            }
+
+            async function addCard(e) {
+              e.preventDefault();
+              await fetch('/api/cards', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  name: document.getElementById('c-name').value,
+                  code: document.getElementById('c-code').value,
+                  color: document.getElementById('c-color').value,
+                  notes: document.getElementById('c-notes').value
+                })
+              });
+              e.target.reset();
+              loadCards();
+            }
+
+            async function delCard(id) {
+              await fetch('/api/cards/' + id, { method: 'DELETE' });
+              loadCards();
+            }
+
+            async function loadFlyers() {
+              const res = await fetch('/api/flyers');
+              const data = await res.json();
+              const list = document.getElementById('flyers-list');
+              list.innerHTML = '';
+              data.forEach(f => {
+                const div = document.createElement('div');
+                div.className = 'item';
+                div.innerHTML = `
+                  <div class="item-head">
+                    <strong>${f.supermarket}</strong>
+                    <button class="del" onclick="delFlyer(${f.id})">Elimina</button>
+                  </div>
+                  <div class="muted">${f.valid_until || 'Nessuna scadenza indicata'}</div>
+                  <a class="btn-link" href="${f.url}" target="_blank" rel="noopener">Apri Volantino</a>
+                `;
+                list.appendChild(div);
+              });
+            }
+
+            async function addFlyer(e) {
+              e.preventDefault();
+              await fetch('/api/flyers', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  supermarket: document.getElementById('f-name').value,
+                  url: document.getElementById('f-url').value,
+                  valid_until: document.getElementById('f-valid').value
+                })
+              });
+              e.target.reset();
+              loadFlyers();
+            }
+
+            async function delFlyer(id) {
+              await fetch('/api/flyers/' + id, { method: 'DELETE' });
+              loadFlyers();
+            }
+
+            loadCards();
+            loadFlyers();
+          </script>
+        </body>
+        </html>
+        '''
+
+        class Handler(BaseHTTPRequestHandler):
+            def send_json(self, payload, status=200):
+                body = json.dumps(payload).encode('utf-8')
+                self.send_response(status)
+                self.send_header('Content-Type', 'application/json; charset=utf-8')
+                self.send_header('Content-Length', str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self):
+                path = urlparse(self.path).path
+                if path == '/':
+                    body = HTML_PAGE.encode('utf-8')
+                    self.send_response(200)
+                    self.send_header('Content-Type', 'text/html; charset=utf-8')
+                    self.send_header('Content-Length', str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                elif path == '/api/cards':
+                    con = sqlite3.connect(DB_PATH)
+                    con.row_factory = sqlite3.Row
+                    rows = [dict(r) for r in con.execute('SELECT * FROM cards ORDER BY id DESC')]
+                    con.close()
+                    self.send_json(rows)
+                elif path == '/api/flyers':
+                    con = sqlite3.connect(DB_PATH)
+                    con.row_factory = sqlite3.Row
+                    rows = [dict(r) for r in con.execute('SELECT * FROM flyers ORDER BY id DESC')]
+                    con.close()
+                    self.send_json(rows)
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+            def do_POST(self):
+                path = urlparse(self.path).path
+                length = int(self.headers.get('Content-Length', 0))
+                data = json.loads(self.rfile.read(length) or b'{}')
+                con = sqlite3.connect(DB_PATH)
+                if path == '/api/cards':
+                    con.execute('INSERT INTO cards (name, code, color, notes) VALUES (?, ?, ?, ?)',
+                                (data.get('name', ''), data.get('code', ''), data.get('color', '#2563eb'), data.get('notes', '')))
+                elif path == '/api/flyers':
+                    con.execute('INSERT INTO flyers (supermarket, url, valid_until) VALUES (?, ?, ?)',
+                                (data.get('supermarket', ''), data.get('url', ''), data.get('valid_until', '')))
+                con.commit()
+                con.close()
+                self.send_json({'ok': True}, 201)
+
+            def do_DELETE(self):
+                path = urlparse(self.path).path
+                con = sqlite3.connect(DB_PATH)
+                if path.startswith('/api/cards/'):
+                    con.execute('DELETE FROM cards WHERE id = ?', (path.split('/')[-1],))
+                elif path.startswith('/api/flyers/'):
+                    con.execute('DELETE FROM flyers WHERE id = ?', (path.split('/')[-1],))
+                con.commit()
+                con.close()
+                self.send_json({'ok': True})
+
+        init_db()
+        print(f"Server attivo su http://0.0.0.0:{PORT}")
+        HTTPServer(('0.0.0.0', PORT), Handler).serve_forever()
+
+volumes:
+  fidelity_data:
